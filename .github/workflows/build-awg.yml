@@ -18,7 +18,7 @@ jobs:
       - name: Преобразуем домены и подсети в AllowedIPs
         run: |
           python3 - << 'EOF'
-          import socket
+          import socket, ipaddress
 
           ips = set()
           domains = set()
@@ -26,18 +26,34 @@ jobs:
           with open("whitelist.conf", "r", encoding="utf-8") as f:
               for line in f:
                   line = line.strip()
-                  if not line or line.startswith("#"):
+                  if not line or line.startswith("#") or line.startswith("["):
                       continue
                   parts = [p.strip() for p in line.split(",")]
-                  if len(parts) < 3 or parts[2] != "Proxy":
+                  if len(parts) < 3:
                       continue
-                  rule_type, value = parts[0], parts[1]
+                  
+                  rule_type = parts[0].upper()
+                  value = parts[1]
+                  action = parts[2].upper()
+
+                  if action != "PROXY":
+                      continue
+
                   if rule_type == "IP-CIDR":
-                      ips.add(value)
-                  elif rule_type in ("DOMAIN", "DOMAIN-SUFFIX"):
+                      try:
+                          net = ipaddress.ip_network(value, strict=False)
+                          ips.add(str(net))
+                      except ValueError:
+                          pass
+                  elif rule_type == "DOMAIN":
                       domains.add(value)
-                      if rule_type == "DOMAIN-SUFFIX":
-                          domains.add("www." + value)
+                  elif rule_type == "DOMAIN-SUFFIX":
+                      domains.add(value)
+                      domains.add("www." + value)
+                  elif rule_type == "DOMAIN-KEYWORD":
+                      for tld in ("com", "net", "org", "io", "co"):
+                          domains.add(f"{value}.{tld}")
+                          domains.add(f"www.{value}.{tld}")
 
           for d in domains:
               try:
@@ -47,13 +63,13 @@ jobs:
               except Exception:
                   pass
 
-          # Добавляем DNS 8.8.8.8, чтобы запросы шли через туннель
+          # DNS 8.8.8.8 всегда идет через туннель
           ips.add("8.8.8.8/32")
 
-          sorted_ips = sorted(ips)
+          sorted_ips = sorted(ips, key=lambda x: ipaddress.ip_network(x))
           with open("allowed_ips.txt", "w", encoding="utf-8") as out:
               out.write(", ".join(sorted_ips) + "\n")
-          print(f"Успешно собрано маршрутов: {len(sorted_ips)}")
+          print(f"Обработано доменов: {len(domains)}, собрано IP-маршрутов: {len(sorted_ips)}")
           EOF
 
       - name: Сохраняем allowed_ips.txt в репозиторий
