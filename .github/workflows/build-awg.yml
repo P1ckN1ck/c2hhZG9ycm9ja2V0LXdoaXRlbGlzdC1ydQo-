@@ -1,0 +1,65 @@
+name: Build AmneziaWG AllowedIPs
+
+on:
+  push:
+    paths:
+      - 'whitelist.conf'
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Скачиваем файлы репозитория
+        uses: actions/checkout@v4
+
+      - name: Преобразуем домены и подсети в AllowedIPs
+        run: |
+          python3 - << 'EOF'
+          import socket
+
+          ips = set()
+          domains = set()
+
+          with open("whitelist.conf", "r", encoding="utf-8") as f:
+              for line in f:
+                  line = line.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  parts = [p.strip() for p in line.split(",")]
+                  if len(parts) < 3 or parts[2] != "Proxy":
+                      continue
+                  rule_type, value = parts[0], parts[1]
+                  if rule_type == "IP-CIDR":
+                      ips.add(value)
+                  elif rule_type in ("DOMAIN", "DOMAIN-SUFFIX"):
+                      domains.add(value)
+                      if rule_type == "DOMAIN-SUFFIX":
+                          domains.add("www." + value)
+
+          for d in domains:
+              try:
+                  _, _, addr_list = socket.gethostbyname_ex(d)
+                  for ip in addr_list:
+                      ips.add(f"{ip}/32")
+              except Exception:
+                  pass
+
+          # Добавляем DNS 8.8.8.8, чтобы запросы шли через туннель
+          ips.add("8.8.8.8/32")
+
+          sorted_ips = sorted(ips)
+          with open("allowed_ips.txt", "w", encoding="utf-8") as out:
+              out.write(", ".join(sorted_ips) + "\n")
+          print(f"Успешно собрано маршрутов: {len(sorted_ips)}")
+          EOF
+
+      - name: Сохраняем allowed_ips.txt в репозиторий
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add allowed_ips.txt
+          git commit -m "Обновление списка IP для AmneziaWG" || exit 0
+          git push
