@@ -15,14 +15,15 @@ jobs:
       - name: Скачиваем файлы репозитория
         uses: actions/checkout@v4
 
-      - name: Преобразуем домены и подсети в AllowedIPs
+      - name: Собираем IP из whitelist и подсетей ASN (Google, YouTube, Meta, Cloudflare)
         run: |
           python3 - << 'EOF'
-          import socket, ipaddress
+          import socket, ipaddress, urllib.request, json
 
-          ips = set()
+          networks = []
           domains = set()
 
+          # 1. Парсим ваш whitelist.conf
           with open("whitelist.conf", "r", encoding="utf-8") as f:
               for line in f:
                   line = line.strip()
@@ -41,8 +42,7 @@ jobs:
 
                   if rule_type == "IP-CIDR":
                       try:
-                          net = ipaddress.ip_network(value, strict=False)
-                          ips.add(str(net))
+                          networks.append(ipaddress.ip_network(value, strict=False))
                       except ValueError:
                           pass
                   elif rule_type == "DOMAIN":
@@ -55,21 +55,45 @@ jobs:
                           domains.add(f"{value}.{tld}")
                           domains.add(f"www.{value}.{tld}")
 
+          # 2. Резолвим одиночные домены (TikTok, CapCut, Picsart и др.)
           for d in domains:
               try:
                   _, _, addr_list = socket.gethostbyname_ex(d)
                   for ip in addr_list:
-                      ips.add(f"{ip}/32")
+                      networks.append(ipaddress.ip_network(f"{ip}/32"))
               except Exception:
                   pass
 
-          # DNS 8.8.8.8 всегда идет через туннель
-          ips.add("8.8.8.8/32")
+          # 3. Подтягиваем полные IPv4-подсети (ASN) для сервисов с динамическими CDN:
+          # AS15169 - Google / Gemini / Google Auth
+          # AS36040 - YouTube / googlevideo.com
+          # AS32934 - Meta / Instagram / WhatsApp
+          # AS13335 - Cloudflare (ChatGPT auth / challenges)
+          asns = ["AS15169", "AS36040", "AS32934", "AS13335"]
+          for asn in asns:
+              try:
+                  url = f"https://stat.ripe.net/data/announced-prefixes/data.json?resource={asn}"
+                  req = urllib.request.urlopen(url, timeout=15)
+                  data = json.loads(req.read().decode("utf-8"))
+                  for item in data.get("data", {}).get("prefixes", []):
+                      prefix = item.get("prefix", "")
+                      if ":" not in prefix: # Берем только IPv4
+                          networks.append(ipaddress.ip_network(prefix, strict=False))
+                  print(f"Загружены префиксы для {asn}")
+              except Exception as e:
+                  print(f"Ошибка загрузки {asn}: {e}")
 
-          sorted_ips = sorted(ips, key=lambda x: ipaddress.ip_network(x))
+          # Добавляем публичные DNS (чтобы DNS-запросы ПК не подменялись провайдером)
+          networks.append(ipaddress.ip_network("8.8.8.8/32"))
+          networks.append(ipaddress.ip_network("1.1.1.1/32"))
+
+          # Объединяем и сжимаем пересекающиеся подсети
+          collapsed = list(ipaddress.collapse_addresses(networks))
+          sorted_ips = [str(net) for net in collapsed]
+
           with open("allowed_ips.txt", "w", encoding="utf-8") as out:
               out.write(", ".join(sorted_ips) + "\n")
-          print(f"Обработано доменов: {len(domains)}, собрано IP-маршрутов: {len(sorted_ips)}")
+          print(f"Итого сжатых маршрутов: {len(sorted_ips)}")
           EOF
 
       - name: Сохраняем allowed_ips.txt в репозиторий
@@ -77,5 +101,5 @@ jobs:
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           git add allowed_ips.txt
-          git commit -m "Обновление списка IP для AmneziaWG" || exit 0
+          git commit -m "Обновление списка IP и ASN для AmneziaWG" || exit 0
           git push
